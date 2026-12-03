@@ -1,0 +1,16 @@
+name: runner probe
+
+on: workflow_dispatch
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: |
+          sw_vers -productVersion
+          uname -m
+          xcodebuild -version 2>&1 | head -2 || true
