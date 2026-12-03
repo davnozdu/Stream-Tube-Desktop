@@ -2,10 +2,13 @@ name: macOS arm64 auto build
 
 # Следит за апстримом community/macos-apple-silicon и, когда там появляются новые
 # коммиты, собирает Stream Tube под Apple Silicon и кладёт ZIP в релизы этого форка.
+#
+# Проверка апстрима идёт на дешёвом ubuntu-раннере, macOS-раннер поднимается только
+# когда действительно есть что собирать.
 
 on:
   schedule:
-    - cron: "13 4 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -26,9 +29,15 @@ env:
   RUSTUP_TOOLCHAIN: "1.100.0"
 
 jobs:
-  build:
-    runs-on: macos-26
+  check:
+    runs-on: ubuntu-latest
     if: github.repository == 'davnozdu/Stream-Tube-Desktop'
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      sha: ${{ steps.check.outputs.sha }}
+      short: ${{ steps.check.outputs.short }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,8 +50,6 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          git config user.name "davnozdu"
-          git config user.email "davnozdu@users.noreply.github.com"
           git remote add upstream "https://github.com/$UPSTREAM_REPO" 2>/dev/null || true
           git fetch --no-tags upstream "$BRANCH"
           sha=$(git rev-parse "upstream/$BRANCH")
@@ -61,53 +68,66 @@ jobs:
             echo "Собираю $tag ($sha)"
           fi
 
+  build:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream source
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/$UPSTREAM_REPO" 2>/dev/null || true
+          git fetch --no-tags upstream "$BRANCH"
+          test "$(git rev-parse "upstream/$BRANCH")" = "${{ needs.check.outputs.sha }}"
+          git checkout -B "build-${{ needs.check.outputs.short }}" "${{ needs.check.outputs.sha }}"
+
       - name: Install Rust
-        if: steps.check.outputs.skip != 'true'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
       - uses: Swatinem/rust-cache@v2
-        if: steps.check.outputs.skip != 'true'
 
       - name: Build and package
-        if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          git checkout -B "build-${{ steps.check.outputs.short }}" "${{ steps.check.outputs.sha }}"
           bundle=$(bash packaging/macos/build-app.sh)
           test "$(lipo -archs "$bundle/Contents/MacOS/streamtube")" = arm64
           version=$(cargo metadata --format-version 1 --no-deps --locked | plutil -extract packages.0.version raw -o - -)
+          test "$version" = "${{ needs.check.outputs.version }}"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/StreamTube-$version-macos-arm64.zip"
           cd dist && shasum -a 256 "StreamTube-$version-macos-arm64.zip" > SHA256SUMS.txt
 
-      - name: Sync fork branch with upstream
-        if: steps.check.outputs.skip != 'true'
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          git checkout -B "$BRANCH" "origin/$BRANCH"
-          git merge --no-edit -m "Sync with upstream ${{ steps.check.outputs.short }}" \
-            "${{ steps.check.outputs.sha }}"
-          git push origin "$BRANCH"
-
       - name: Upload artifact
-        if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: streamtube-macos-arm64-${{ steps.check.outputs.short }}
+          name: streamtube-macos-arm64-${{ needs.check.outputs.short }}
           path: |
             dist/*-macos-arm64.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
+      - name: Sync fork branch with upstream
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          git config user.name "davnozdu"
+          git config user.email "davnozdu@users.noreply.github.com"
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+          git merge --no-edit -m "Sync with upstream ${{ needs.check.outputs.short }}" \
+            "${{ needs.check.outputs.sha }}"
+          git push origin "$BRANCH"
+
       - name: Publish release
-        if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.check.outputs.version }}
-          SHORT: ${{ steps.check.outputs.short }}
-          SHA: ${{ steps.check.outputs.sha }}
-          TAG: ${{ steps.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SHORT: ${{ needs.check.outputs.short }}
+          SHA: ${{ needs.check.outputs.sha }}
+          TAG: ${{ needs.check.outputs.tag }}
           BRANCH: ${{ env.BRANCH }}
           UPSTREAM_REPO: ${{ env.UPSTREAM_REPO }}
         run: |
