@@ -1,0 +1,117 @@
+name: macOS arm64 auto build
+
+# Следит за апстримом community/macos-apple-silicon и, когда там появляются новые
+# коммиты, собирает Stream Tube под Apple Silicon и кладёт ZIP в релизы этого форка.
+
+on:
+  schedule:
+    - cron: "13 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Пересобрать даже если сборка этого коммита уже выложена"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-auto-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Avaneesh-Inamdar/Stream-Tube-Desktop
+  BRANCH: community/macos-apple-silicon
+  RUSTUP_TOOLCHAIN: "1.100.0"
+
+jobs:
+  build:
+    runs-on: macos-26
+    if: github.repository == 'davnozdu/Stream-Tube-Desktop'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream for new commits
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          git config user.name "davnozdu"
+          git config user.email "davnozdu@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM_REPO" 2>/dev/null || true
+          git fetch --no-tags upstream "$BRANCH"
+          sha=$(git rev-parse "upstream/$BRANCH")
+          short=$(git rev-parse --short=7 "upstream/$BRANCH")
+          version=$(git show "upstream/$BRANCH:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+          tag="macos-v$version-$short"
+          echo "sha=$sha"           >> "$GITHUB_OUTPUT"
+          echo "short=$short"       >> "$GITHUB_OUTPUT"
+          echo "version=$version"   >> "$GITHUB_OUTPUT"
+          echo "tag=$tag"           >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Сборка $tag уже выложена, пропускаю."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Собираю $tag ($sha)"
+          fi
+
+      - name: Install Rust
+        if: steps.check.outputs.skip != 'true'
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.skip != 'true'
+
+      - name: Build and package
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git checkout -B "build-${{ steps.check.outputs.short }}" "${{ steps.check.outputs.sha }}"
+          bundle=$(bash packaging/macos/build-app.sh)
+          test "$(lipo -archs "$bundle/Contents/MacOS/streamtube")" = arm64
+          version=$(cargo metadata --format-version 1 --no-deps --locked | plutil -extract packages.0.version raw -o - -)
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/StreamTube-$version-macos-arm64.zip"
+          cd dist && shasum -a 256 "StreamTube-$version-macos-arm64.zip" > SHA256SUMS.txt
+
+      - name: Sync fork branch with upstream
+        if: steps.check.outputs.skip != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+          git merge --no-edit -m "Sync with upstream ${{ steps.check.outputs.short }}" \
+            "${{ steps.check.outputs.sha }}"
+          git push origin "$BRANCH"
+
+      - name: Publish release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.check.outputs.tag }}"
+          notes=$(cat <<EOF
+          Неофициальная сборка Stream Tube для Apple Silicon, собрана из
+          [$UPSTREAM_REPO@${{ steps.check.outputs.short }}](https://github.com/$UPSTREAM_REPO/commit/${{ steps.check.outputs.sha }})
+          (ветка \`$BRANCH\`) в GitHub Actions.
+          
+          - Нужен Homebrew libmpv: \`brew install mpv\`
+          - Приложение подписано ad-hoc, без нотаризации: при первом запуске System Settings → Privacy & Security → Open Anyway
+          - Скачивание выше 360p требует yt-dlp и FFmpeg
+          EOF
+          )
+          gh release create "$tag" \
+            "dist/StreamTube-${{ steps.check.outputs.version }}-macos-arm64.zip" \
+            dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "${{ steps.check.outputs.sha }}" \
+            --title "Stream Tube ${{ steps.check.outputs.version }} — macOS arm64" \
+            --notes "$notes" \
+            --latest
