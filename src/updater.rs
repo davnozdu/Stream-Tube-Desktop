@@ -187,6 +187,11 @@ pub fn check() -> Result<Option<Release>> {
     if !is_update(&tag) {
         return Ok(None);
     }
+    // A build that already installed this release must not see it as new again:
+    // its own tag is not always readable from the binary (a rebuild, a merge).
+    if store::kv_get("update_installed_tag").as_deref() == Some(tag.as_str()) {
+        return Ok(None);
+    }
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     Ok(Some(Release {
         name: Some(s("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| tag.clone()),
@@ -375,6 +380,7 @@ fn install_macos_bundle(zip: &std::path::Path, rel: Release, cx: &mut App) {
     match swap_in_macos_bundle(zip) {
         Ok(bundle) => {
             store::kv_set("update_skip", "");
+            store::kv_set("update_installed_tag", &rel.tag);
             crate::flush_watch_history(cx);
             let mut open = std::process::Command::new("open");
             open.arg("-n");
