@@ -90,28 +90,41 @@ jobs:
             "${{ steps.check.outputs.sha }}"
           git push origin "$BRANCH"
 
+      - name: Upload artifact
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamtube-macos-arm64-${{ steps.check.outputs.short }}
+          path: |
+            dist/*-macos-arm64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
       - name: Publish release
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.check.outputs.version }}
+          SHORT: ${{ steps.check.outputs.short }}
+          SHA: ${{ steps.check.outputs.sha }}
+          TAG: ${{ steps.check.outputs.tag }}
+          BRANCH: ${{ env.BRANCH }}
+          UPSTREAM_REPO: ${{ env.UPSTREAM_REPO }}
         run: |
           set -euo pipefail
-          tag="${{ steps.check.outputs.tag }}"
-          notes=$(cat <<EOF
-          Неофициальная сборка Stream Tube для Apple Silicon, собрана из
-          [$UPSTREAM_REPO@${{ steps.check.outputs.short }}](https://github.com/$UPSTREAM_REPO/commit/${{ steps.check.outputs.sha }})
-          (ветка \`$BRANCH\`) в GitHub Actions.
-          
-          - Нужен Homebrew libmpv: \`brew install mpv\`
-          - Приложение подписано ad-hoc, без нотаризации: при первом запуске System Settings → Privacy & Security → Open Anyway
-          - Скачивание выше 360p требует yt-dlp и FFmpeg
-          EOF
-          )
-          gh release create "$tag" \
-            "dist/StreamTube-${{ steps.check.outputs.version }}-macos-arm64.zip" \
+          {
+            echo "Неофициальная сборка Stream Tube для Apple Silicon (ветка \`$BRANCH\`),"
+            echo "собрана в GitHub Actions из [$UPSTREAM_REPO@$SHORT](https://github.com/$UPSTREAM_REPO/commit/$SHA)."
+            echo
+            echo "- Нужен Homebrew libmpv: \`brew install mpv\`"
+            echo "- Подпись ad-hoc, без нотаризации: при первом запуске System Settings → Privacy & Security → Open Anyway"
+            echo "- Скачивание выше 360p требует yt-dlp и FFmpeg (приложение предложит их поставить)"
+          } > notes.md
+          gh release create "$TAG" \
+            "dist/StreamTube-$VERSION-macos-arm64.zip" \
             dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
-            --target "${{ steps.check.outputs.sha }}" \
-            --title "Stream Tube ${{ steps.check.outputs.version }} — macOS arm64" \
-            --notes "$notes" \
+            --target "$SHA" \
+            --title "Stream Tube $VERSION — macOS arm64" \
+            --notes-file notes.md \
             --latest
