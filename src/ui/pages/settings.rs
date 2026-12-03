@@ -1275,7 +1275,18 @@ impl SettingsPage {
             .child(row("Video engine", video_engine, div(), cx))
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
             .when(cfg!(target_os = "macos"), |card| {
-                card.child(row("Updates", "Local macOS build. Rebuild from source to update.", div(), cx))
+                card.child(row(
+                    "Install updates automatically",
+                    "New builds arrive from this fork's GitHub releases and replace the app in place",
+                    switch("upd-install", s.install_updates, |s, v| s.install_updates = v, cx),
+                    cx,
+                ))
+                .child(row(
+                    "Check for updates at startup",
+                    "",
+                    switch("upd-auto-mac", s.check_updates, |s, v| s.check_updates = v, cx),
+                    cx,
+                ))
             })
             .when(!cfg!(target_os = "macos"), |card| {
                 use crate::updater::Status;

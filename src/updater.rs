@@ -8,12 +8,12 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const REPO: &str = "Avaneesh-Inamdar/Stream-Tube-Desktop";
-/// Where release files may come from. The project is moving to the StreamTubeProject
-/// organization; once it has, GitHub serves the files from there, so versions from
-/// before the move have to accept both places to keep updating.
-const RELEASE_REPOS: [&str; 2] = [REPO, "StreamTubeProject/Stream-Tube-Desktop"];
-pub const RELEASES_PAGE: &str = "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases";
+// Fork build: the app updates itself from this fork's releases, which the CI fills
+// with macOS arm64 builds of every new upstream commit.
+const REPO: &str = "davnozdu/Stream-Tube-Desktop";
+/// Where release files may come from.
+const RELEASE_REPOS: [&str; 1] = [REPO];
+pub const RELEASES_PAGE: &str = "https://github.com/davnozdu/Stream-Tube-Desktop/releases";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -61,7 +61,14 @@ pub fn current_version() -> &'static str {
 /// (major, minor, patch, stage, stage number). A plain release ranks above any
 /// alpha / beta / rc of the same number.
 fn parse_version(v: &str) -> (u64, u64, u64, u32, u64) {
-    let v = v.trim().trim_start_matches(['v', 'V']);
+    let v = v.trim();
+    // fork builds are tagged macos-v1.0.0-<commit>, the commit must not count as a pre-release
+    let v = v.strip_prefix("macos-").unwrap_or(v);
+    let v = v.trim_start_matches(['v', 'V']);
+    let v = match v.rsplit_once('-') {
+        Some((head, tail)) if tail.len() >= 7 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => v,
+    };
     let (core, pre) = v.split_once('-').unwrap_or((v, ""));
     let mut n = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     let (a, b, c) = (n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0));
@@ -85,11 +92,39 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     parse_version(tag) > parse_version(current)
 }
 
+/// Commit baked into this build (see build.rs); empty when it was built without git.
+pub fn build_sha() -> &'static str {
+    option_env!("STREAMTUBE_BUILD_SHA").unwrap_or("")
+}
+
+/// The trailing commit of a fork tag: `macos-v1.0.0-4866ef2` → `4866ef2`.
+fn tag_commit(tag: &str) -> Option<&str> {
+    let (_, tail) = tag.trim().rsplit_once('-')?;
+    (tail.len() >= 7 && tail.bytes().all(|b| b.is_ascii_hexdigit())).then_some(tail)
+}
+
+/// Is `tag` a build this copy should move to? A higher version, or the same version
+/// from another commit — the fork publishes a release per upstream commit.
+pub fn is_update(tag: &str) -> bool {
+    if is_newer(tag, current_version()) {
+        return true;
+    }
+    if parse_version(tag) != parse_version(current_version()) {
+        return false;
+    }
+    match (tag_commit(tag), build_sha()) {
+        (Some(tag_sha), build) => !build.is_empty() && tag_sha != build,
+        _ => false,
+    }
+}
+
 fn pick_asset(assets: &[Value]) -> Option<Asset> {
     let want = |name: &str| {
         let n = name.to_ascii_lowercase();
         if cfg!(windows) {
             n.ends_with(".exe") && n.contains("setup")
+        } else if cfg!(target_os = "macos") {
+            n.ends_with(".zip") && n.contains("macos") && n.contains("arm64")
         } else {
             n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage"))
         }
@@ -141,9 +176,15 @@ pub fn check() -> Result<Option<Release>> {
         .iter()
         .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
         .filter_map(|r| Some((r.get("tag_name")?.as_str()?.to_string(), r)))
-        .max_by(|a, b| parse_version(&a.0).cmp(&parse_version(&b.0)));
+        // of two releases with the same version, the fork's newer commit wins
+        .max_by(|a, b| {
+            parse_version(&a.0).cmp(&parse_version(&b.0)).then_with(|| {
+                let at = |r: &Value| r.get("published_at").and_then(Value::as_str).unwrap_or("").to_string();
+                at(a.1).cmp(&at(b.1))
+            })
+        });
     let Some((tag, r)) = newest else { return Ok(None) };
-    if !is_newer(&tag, current_version()) {
+    if !is_update(&tag) {
         return Ok(None);
     }
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -176,6 +217,13 @@ pub fn check_now(manual: bool, cx: &mut App) {
             Ok(Some(rel)) => {
                 let skipped = store::kv_get("update_skip").as_deref() == Some(rel.tag.as_str());
                 set_status(Status::Available(rel.clone()), cx);
+                // Fork builds replace themselves in place, so there is nothing to ask
+                // when "Install updates automatically" is on.
+                #[cfg(target_os = "macos")]
+                if !manual && !skipped && rel.asset.is_some() && store::settings_snapshot().install_updates {
+                    install(cx);
+                    return;
+                }
                 if manual || !skipped {
                     show_dialog(cx);
                 }
@@ -199,8 +247,16 @@ pub fn check_now(manual: bool, cx: &mut App) {
 
 /// Startup check, a few seconds after launch.
 pub fn check_on_startup(cx: &mut App) {
-    if cfg!(target_os = "macos") || !store::settings_snapshot().check_updates {
+    if !store::settings_snapshot().check_updates {
         return;
+    }
+    // a previous update left the old bundle next to the new one, it is no longer running
+    #[cfg(target_os = "macos")]
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bundle) = exe.ancestors().nth(3) {
+            let _ = std::fs::remove_dir_all(bundle.with_extension("app.old"));
+            let _ = std::fs::remove_dir_all(crate::store::data_dir().join("update").join("unpacked"));
+        }
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(std::time::Duration::from_secs(6)).await;
@@ -228,7 +284,7 @@ pub fn install(cx: &mut App) {
         Status::Available(r) => r.clone(),
         _ => return,
     };
-    let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| cfg!(windows)) else {
+    let Some(Asset { name, url, size, sha256 }) = rel.asset.clone().filter(|_| cfg!(any(windows, target_os = "macos"))) else {
         // no installer for this platform: the release page has the downloads
         let _ = open::that(&rel.page);
         return;
@@ -280,6 +336,9 @@ pub fn install(cx: &mut App) {
             cx.update(|cx| set_status(Status::Downloading(rel2, p), cx));
         };
         cx.update(|cx| match res {
+            #[cfg(target_os = "macos")]
+            Ok(path) => install_macos_bundle(&path, rel, cx),
+            #[cfg(not(target_os = "macos"))]
             Ok(path) => run_installer(&path, rel, cx),
             Err(e) => {
                 set_status(Status::Available(rel), cx);
@@ -306,6 +365,83 @@ fn portable_dir(executable: &std::path::Path) -> Option<&std::path::Path> {
     let name = executable.file_name()?.to_str()?;
     let portable = dir.join("streamtube.portable").is_file() || dir.join("README.md").is_file();
     (name.eq_ignore_ascii_case("streamtube.exe") && portable && dir.join("libmpv-2.dll").is_file()).then_some(dir)
+}
+
+/// macOS has no installer: unpack the release ZIP, check the signature, swap the
+/// bundle in place and start the new copy. The running process keeps its own
+/// (already renamed) bundle, so nothing is pulled from under it.
+#[cfg(target_os = "macos")]
+fn install_macos_bundle(zip: &std::path::Path, rel: Release, cx: &mut App) {
+    match swap_in_macos_bundle(zip) {
+        Ok(bundle) => {
+            store::kv_set("update_skip", "");
+            crate::flush_watch_history(cx);
+            let mut open = std::process::Command::new("open");
+            open.arg("-n");
+            // a portable/profile install must stay on its own data directory
+            if let Some(dir) = std::env::var_os("STREAMTUBE_DATA_DIR").filter(|d| !d.is_empty()) {
+                let mut env = std::ffi::OsString::from("STREAMTUBE_DATA_DIR=");
+                env.push(dir);
+                open.arg("--env").arg(env);
+            }
+            if let Err(e) = open.arg(&bundle).spawn() {
+                toast(cx, tf!("Updated, but the new version did not start: {0}", e));
+            }
+            cx.quit();
+        }
+        Err(e) => {
+            set_status(Status::Available(rel), cx);
+            toast(cx, tf!("Update failed: {0}", e));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn swap_in_macos_bundle(zip: &std::path::Path) -> Result<std::path::PathBuf> {
+    // …/Stream Tube.app/Contents/MacOS/streamtube → the bundle
+    let exe = std::env::current_exe()?;
+    let bundle = exe
+        .ancestors()
+        .nth(3)
+        .filter(|p| p.extension().is_some_and(|e| e == "app"))
+        .ok_or_else(|| anyhow!("this copy is not inside an .app bundle"))?
+        .to_path_buf();
+
+    let staging = crate::store::data_dir().join("update").join("unpacked");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
+    let unpacked = std::process::Command::new("ditto")
+        .arg("-x")
+        .arg("-k")
+        .arg(zip)
+        .arg(&staging)
+        .status()?;
+    if !unpacked.success() {
+        anyhow::bail!("could not unpack the download");
+    }
+    let new = std::fs::read_dir(&staging)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .ok_or_else(|| anyhow!("the download has no app bundle"))?;
+
+    // never install something that would not launch
+    let signed = std::process::Command::new("codesign")
+        .args(["--verify", "--strict"])
+        .arg(&new)
+        .output()?;
+    if !signed.status.success() {
+        anyhow::bail!("the downloaded app is not signed correctly");
+    }
+
+    let previous = bundle.with_extension("app.old");
+    let _ = std::fs::remove_dir_all(&previous);
+    std::fs::rename(&bundle, &previous)
+        .context("could not replace the app (is it in a folder this user cannot write to?)")?;
+    if let Err(e) = std::fs::rename(&new, &bundle) {
+        let _ = std::fs::rename(&previous, &bundle); // put the working copy back
+        anyhow::bail!("could not install the new version: {e}");
+    }
+    Ok(bundle)
 }
 
 fn run_installer(path: &std::path::Path, rel: Release, cx: &mut App) {
@@ -356,8 +492,37 @@ mod tests {
     }
 
     #[test]
+    fn fork_tags() {
+        // macos-v<version>-<commit>: the commit suffix is not a pre-release marker
+        assert!(!is_newer("macos-v1.0.0-4866ef2", "1.0.0"));
+        assert!(is_newer("macos-v1.0.1-4866ef2", "1.0.0"));
+        assert!(is_newer("macos-v1.0.10-abcdef1", "macos-v1.0.9-abcdef1"));
+        assert!(!is_newer("macos-v1.0.0-abcdef1", "macos-v1.0.0-aaaaaaa"));
+    }
+
+    #[test]
+    fn same_version_from_another_commit_is_an_update() {
+        // a build knows its own commit; the tag of another commit means a new build
+        let build = super::build_sha();
+        if build.is_empty() {
+            return;
+        }
+        assert!(!super::is_update(&format!("macos-v{}", super::current_version())));
+        assert!(!super::is_update(&format!("macos-v{}-{build}", super::current_version())));
+        assert!(super::is_update(&format!("macos-v{}-0123456", super::current_version())));
+        assert!(super::is_update("macos-v9.9.9-0123456"));
+        assert!(!super::is_update(&format!("v{}", super::current_version())));
+    }
+
+    #[test]
     fn assets_come_from_this_repo_with_a_checksum() {
-        let ext = if cfg!(windows) { "setup.exe" } else { "linux-x86_64.tar.gz" };
+        let ext = if cfg!(windows) {
+            "setup.exe"
+        } else if cfg!(target_os = "macos") {
+            "macos-arm64.zip"
+        } else {
+            "linux-x86_64.tar.gz"
+        };
         let asset = |name: &str, url: &str| {
             serde_json::json!({ "name": name, "browser_download_url": url, "size": 5, "digest": format!("sha256:{}", "AB".repeat(32)) })
         };
@@ -367,9 +532,8 @@ mod tests {
         // another repository, or a name that is a path
         assert!(pick_asset(&[asset(&good, &format!("https://github.com/someone/else/releases/download/v1.0.0/{good}"))]).is_none());
         assert!(pick_asset(&[asset(&format!("..\\{good}"), &format!("https://github.com/{}/releases/download/v1.0.0/x", super::REPO))]).is_none());
-        // the organization the project is moving to, but not names that only start the same
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_some());
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop-fork/releases/download/v1.0.0/{good}"))]).is_none());
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProjectX/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
+        // the upstream project's releases are not this build's updates
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/{}-fork/releases/download/v1.0.0/{good}", super::REPO))]).is_none());
     }
 }

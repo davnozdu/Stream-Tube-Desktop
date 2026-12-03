@@ -105,6 +105,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build and package
+        env:
+          # the tag carries this commit and the app compares it to decide on updates
+          STREAMTUBE_BUILD_SHA: ${{ needs.check.outputs.short }}
         run: |
           set -euo pipefail
           if [ -f packaging/macos/build-bundled-app.sh ]; then
