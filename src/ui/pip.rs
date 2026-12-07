@@ -85,6 +85,19 @@ pub fn open(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// The player's "Picture-in-picture" control opens the floating panel. On Windows
+/// and Linux the same control doubles as the Miniplayer button, so it only floats
+/// the video when the user asked for that ("above other apps"); on macOS floating
+/// the picture is the whole point of the control, so it always opens the panel.
+pub fn open_or_miniplayer(window: &mut Window, cx: &mut App) {
+    if cfg!(target_os = "macos") || crate::store::settings_snapshot().pip_always_on_top {
+        crate::ui::app::exit_fullscreen(window, cx);
+        open(cx);
+    } else {
+        crate::ui::app::go_back_keep_playing(window, cx);
+    }
+}
+
 pub fn close(window: &mut Window, cx: &mut App) {
     clear(cx);
     window.remove_window();

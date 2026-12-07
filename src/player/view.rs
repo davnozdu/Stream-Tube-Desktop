@@ -992,15 +992,11 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             .checked(looping),
         );
     }
-    // the control bar's Miniplayer button
+    // the control bar's Picture-in-picture button
     if !pip && !ui.shorts {
-        items.push(MenuItem::new("picture-in-picture-2", translate("Miniplayer"), |window, cx| {
-            if store::settings_snapshot().pip_always_on_top {
-                crate::ui::app::exit_fullscreen(window, cx);
-                crate::ui::pip::open(cx);
-            } else {
-                crate::ui::app::go_back_keep_playing(window, cx);
-            }
+        let label = if cfg!(target_os = "macos") { "Picture in picture" } else { "Miniplayer" };
+        items.push(MenuItem::new("picture-in-picture-2", translate(label), |window, cx| {
+            crate::ui::pip::open_or_miniplayer(window, cx);
         }));
     }
     if !id.is_empty() {
@@ -1685,12 +1681,7 @@ impl PlayerView {
             })))
             .when(!self.pip && !narrow, |d| {
                 d.child(ctl_btn("c-pip", "picture-in-picture").on_click(|_, window, cx| {
-                    if store::settings_snapshot().pip_always_on_top {
-                        crate::ui::app::exit_fullscreen(window, cx);
-                        crate::ui::pip::open(cx);
-                    } else {
-                        crate::ui::app::go_back_keep_playing(window, cx);
-                    }
+                    crate::ui::pip::open_or_miniplayer(window, cx);
                 }))
             })
             .when(!fullscreen && !self.pip && !narrow, |d| {
