@@ -7,6 +7,13 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      source_ref:
+        description: Git ref of the macOS port when it lives outside the release tag
+        type: string
+      expected_version:
+        description: Release version that must match Cargo.toml at the selected ref
+        type: string
 
 permissions:
   contents: read
@@ -19,24 +26,71 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check package version
+        id: package
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        shell: bash
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps --locked | plutil -extract packages.0.version raw -o - -)
+          if [[ -n "$EXPECTED_VERSION" && "$version" != "$EXPECTED_VERSION" ]]; then
+            printf '::error::macOS source version %s does not match release version %s\n' "$version" "$EXPECTED_VERSION"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
       - name: Build and package
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        shell: bash
         run: |
           bundle=$(bash packaging/macos/build-app.sh)
           test "$(lipo -archs "$bundle/Contents/MacOS/streamtube")" = arm64
-          version=$(cargo metadata --format-version 1 --no-deps --locked | plutil -extract packages.0.version raw -o - -)
-          ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/StreamTube-$version-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/StreamTube-$VERSION-macos-arm64.zip"
+
+      - name: Build and verify Safari test ZIP
+        env:
+          STREAMTUBE_SAFARI_PROTOTYPE: "1"
+          VERSION: ${{ steps.package.outputs.version }}
+        shell: bash
+        run: |
+          bundle=$(bash packaging/macos/build-app.sh)
+          archive="dist/StreamTube-$VERSION-macos-arm64-Safari-Test.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" "$archive"
+          extracted=$(mktemp -d)
+          ditto -x -k "$archive" "$extracted"
+          app="$extracted/${bundle##*/}"
+          extension="$app/Contents/PlugIns/Stream Tube Safari History Extension.appex"
+          test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$extension/Contents/Info.plist")" = com.apple.Safari.web-extension
+          for target in "$app" "$extension"; do
+            executable=$(plutil -extract CFBundleExecutable raw "$target/Contents/Info.plist")
+            test "$(lipo -archs "$target/Contents/MacOS/$executable")" = arm64
+          done
+          cmp LICENSE "$app/Contents/Resources/LICENSE"
+          codesign --verify --deep --strict --verbose=2 "$app"
 
       - name: Test
         run: cargo test --release --locked
+
+      - name: Test Safari connection
+        run: node --test packaging/macos/safari-history/connect.test.cjs
 
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
           path: dist/*-macos-arm64.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-safari-test
+          path: dist/*-macos-arm64-Safari-Test.zip
           if-no-files-found: error
